@@ -125,6 +125,7 @@
     <button id="themeBtn" title="深色/浅色">🌓</button>
     <button id="exportBtn" title="导出持仓与自选，用于跨设备同步">导出</button>
     <button id="importBtn" title="导入持仓与自选">导入</button>
+    <button id="syncBtn" title="GitHub 云同步：自动同步持仓到两台设备">云同步</button>
   </div>
 </header>
 <div class="statusbar">
@@ -269,7 +270,8 @@ const state = {
   finnhubKey:'', refreshSec:60, timer:null, lastHistRefresh:0, chart:null,
   marketTab:'cn', marketSort:'f3', marketPage:1,
   boardType:'industry', boardSort:'f3', boardPage:1,
-  cash:0, trade:null
+  cash:0, trade:null,
+  ghToken:'', ghOwner:'CJLGGGGGGood', ghRepo:'CJLGGGGGood', syncSha:null
 };
 
 /* ================= 工具 ================= */
@@ -287,7 +289,7 @@ async function fetchJSON(url, timeout, retries){
   timeout=timeout||9000; retries=(retries==null)?2:retries; let lastErr;
   for(let i=0;i<=retries;i++){
     const ctrl=new AbortController(); const t=setTimeout(()=>ctrl.abort(), timeout);
-    try{ const res=await fetch(url,{signal:ctrl.signal,cache:'no-store'}); if(!res.ok) throw new Error('HTTP '+res.status); return await res.json(); }
+    try{ const res=await fetch(url,{signal:ctrl.signal,cache:'no-store',referrerPolicy:'no-referrer'}); if(!res.ok) throw new Error('HTTP '+res.status); return await res.json(); }
     catch(e){ lastErr=e; } finally{ clearTimeout(t); }
     if(i<retries) await new Promise(r=>setTimeout(r,500));
   }
@@ -428,25 +430,36 @@ async function getHistoryCrypto(item){
 }
 
 /* ================= 大盘指数（市场环境因子） ================= */
-async function getIndexHistory(market){
-  const ck='IDX_'+market; if(state.indexCache[ck]) return state.indexCache[ck];
+function getRegimeIndex(item, name){
+  const nm=String(name||item.name||'');
+  if(/纳指|纳斯达克|纳100/.test(nm)) return {name:'纳斯达克', secid:'100.NDX'};
+  if(/标普|S&P/.test(nm)) return {name:'标普500', secid:'100.SPX'};
+  if(/道指|道琼斯/.test(nm)) return {name:'道琼斯', secid:'100.DJIA'};
+  if(/恒生/.test(nm)) return {name:'恒生指数', secid:'100.HSI'};
+  if(item.market==='hk') return {name:'恒生指数', secid:'100.HSI'};
+  if(item.market==='us') return {name:'标普500', secid:'100.SPX'};
+  if(item.market==='sh'||item.market==='sz') return {name:'上证指数', secid:'1.000001'};
+  return null;
+}
+async function getIndexHistory(secid, name){
+  const ck='IDX_'+secid; if(state.indexCache[ck]) return state.indexCache[ck];
   let out=null;
   try{
-    if(market==='sh'||market==='sz'){ const h=await getHistory({market:'sh',code:'000001'}); out={name:'上证指数', closes:h.closes}; }
-    else if(market==='hk'){ const url='https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=100.HSI&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58&klt=101&fqt=1&beg='+recentBeg()+'&end=20500101&lmt=200'; const j=await fetchJSON(url); out={name:'恒生指数', closes:(j.data.klines||[]).map(s=>+s.split(',')[2])}; }
-    else if(market==='us'){ const url='https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=100.SPX&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58&klt=101&fqt=1&beg='+recentBeg()+'&end=20500101&lmt=200'; const j=await fetchJSON(url); out={name:'标普500', closes:(j.data.klines||[]).map(s=>+s.split(',')[2])}; }
-    else return null;
-  }catch(e){ return null; }
-  state.indexCache[ck]=out; return out;
+    if(secid==='1.000001'){ const h=await getHistory({market:'sh',code:'000001'}); out={name:name||'上证指数', closes:h.closes}; }
+    else{ const url='https://push2his.eastmoney.com/api/qt/stock/kline/get?secid='+secid+'&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58&klt=101&fqt=1&beg='+recentBeg()+'&end=20500101&lmt=200'; const j=await fetchJSON(url); const kl=j&&j.data&&j.data.klines; if(kl&&kl.length) out={name:name||'', closes:kl.map(s=>+s.split(',')[2])}; }
+  }catch(e){ out=null; }
+  if(out) state.indexCache[ck]=out;
+  return out;
 }
-async function marketRegime(item){
-  const idx=await getIndexHistory(item.market); if(!idx) return null;
+async function marketRegime(item, name){
+  const idxInfo=getRegimeIndex(item, name); if(!idxInfo) return null;
+  const idx=await getIndexHistory(idxInfo.secid, idxInfo.name); if(!idx) return null;
   const c=idx.closes; if(!c||c.length<51) return null;
   const ma20=sma(c,20), ma50=sma(c,50); const last=c.length-1;
   let v=0; if(c[last]>ma20[last]) v++; else v--; if(c[last]>ma50[last]) v++; else v--;
   const desc = v>=2?'大盘强势（多头）':(v<=-2?'大盘弱势（空头）':'大盘震荡');
   const chg = c.length>1 ? (c[last]/c[last-1]-1)*100 : 0;
-  return { name:idx.name, value:v>=2?1.2:(v<=-2?-1.2:0), desc, chg };
+  return { name:idxInfo.name, value:v>=2?1.2:(v<=-2?-1.2:0), desc, chg };
 }
 
 /* ================= 技术指标 ================= */
@@ -578,9 +591,9 @@ async function getFinnhubNews(item){
   const arr=await fetchJSON(url); return (arr||[]).slice(0,8).map(x=>({ title:x.headline, date:new Date(x.datetime*1000).toLocaleDateString('zh-CN'), url:x.url, source:x.source }));
 }
 async function fetchEvents(item){
-  if(item.market==='crypto') return {type:'fng', fng:await getFNG()};
-  if(item.market==='sh'||item.market==='sz'||item.market==='hk') return {type:'ann', anns:await getAnnouncements(item)};
-  if(item.market==='us') return {type:'us', hasKey:!!state.finnhubKey, news:state.finnhubKey?await getFinnhubNews(item):null};
+  if(item.market==='crypto'){ try{ return {type:'fng', fng:await getFNG()}; }catch(e){ return {type:'fng', fng:null}; } }
+  if(item.market==='sh'||item.market==='sz'||item.market==='hk'){ try{ return {type:'ann', anns:await getAnnouncements(item)}; }catch(e){ return {type:'ann', anns:[]}; } }
+  if(item.market==='us'){ try{ return {type:'us', hasKey:!!state.finnhubKey, news:state.finnhubKey?await getFinnhubNews(item):null}; }catch(e){ return {type:'us', hasKey:!!state.finnhubKey, news:null}; } }
   return {type:'none'};
 }
 
@@ -618,7 +631,9 @@ function renderHoldings(){
   let html='<div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-bottom:12px;font-size:13px">';
   html+=`<span>可用资金 <input type="number" id="cashInput" value="${state.cash}" step="any" style="width:110px;margin-left:4px"> 元</span>`;
   html+=`<span>总资产 <b class="num">${fmt(totAssets,2)}</b></span><span>持仓市值 <b class="num">${fmt(totVal,2)}</b></span>`;
-  html+=`<span>总盈亏 <b class="num" style="color:${pcol}">${psgn}${fmt(Math.abs(totPnl),2)}（${psgn}${fmt(Math.abs(totPnlPct),2)}%）</b></span></div>`;
+  html+=`<span>总盈亏 <b class="num" style="color:${pcol}">${psgn}${fmt(Math.abs(totPnl),2)}（${psgn}${fmt(Math.abs(totPnlPct),2)}%）</b></span>`;
+  if(state.holdings.length) html+=`<button id="clearHoldings" style="font-size:12px;color:${PALETTE[theme].critical}">清空全部持仓</button>`;
+  html+='</div>';
 
   if(!state.holdings.length){ html+='<div class="empty">暂无持仓。可用上方表单录入已有持仓，或用「买/卖」记账。</div>'; }
   else{
@@ -639,7 +654,7 @@ function renderHoldings(){
         <td class="num">${fmt(val,2)}</td>
         <td class="num"><span style="color:${col}">${sgn}${fmt(Math.abs(pnl),2)}<br>${sgn}${fmt(Math.abs(pnlPct),2)}%</span><br><span class="sym">回本需+${rt.toFixed(2)}%</span></td>
         <td><span class="sym">${esc(advice)}</span></td>
-        <td class="num"><button class="tb" data-act="buy" data-k="${esc(key(pos))}">买</button> <button class="tb" data-act="sell" data-k="${esc(key(pos))}">卖</button></td>
+        <td class="num"><button class="tb" data-act="buy" data-k="${esc(key(pos))}">买</button> <button class="tb" data-act="sell" data-k="${esc(key(pos))}">卖</button> <button class="del" data-k="${esc(key(pos))}" title="删除该持仓记录（不改现金）">删</button></td>
       </tr>`;
     });
     html+='</tbody></table>';
@@ -647,6 +662,7 @@ function renderHoldings(){
   html+=`<div class="muted" style="font-size:12px;margin-top:8px">费用：佣金万五(最低5元) · 印花税卖出0.05% · 过户费万0.1。单笔&lt;1万元时5元最低费占比偏高，建议低频。</div>`;
   $('#holdingsBody').innerHTML=html;
   const ci=$('#cashInput'); if(ci){ ci.addEventListener('change',()=>{ state.cash=parseFloat(ci.value)||0; persist(); renderHoldings(); }); }
+  const cc=$('#clearHoldings'); if(cc){ cc.addEventListener('click',()=>{ if(confirm('确定清空全部持仓记录吗？（可用资金不变）')){ state.holdings=[]; persist(); renderHoldings(); } }); }
 }
 
 function openTrade(item, act){
@@ -699,6 +715,60 @@ function confirmTrade(){
   hideTrade(); persist(); renderHoldings();
 }
 function hideTrade(){ $('#tradeMask').style.display='none'; state.trade=null; }
+
+/* ================= GitHub 云同步 ================= */
+let syncTimer=null;
+async function ghRequest(path, method, body){
+  const url='https://api.github.com/repos/'+state.ghOwner+'/'+state.ghRepo+'/contents/'+path;
+  const res=await fetch(url,{ method:method||'GET', referrerPolicy:'no-referrer',
+    headers:{ 'Authorization':'Bearer '+state.ghToken, 'Accept':'application/vnd.github+json', 'Content-Type':'application/json' },
+    body: body?JSON.stringify(body):undefined });
+  if(res.status===404) return null;
+  if(!res.ok) throw new Error('GitHub HTTP '+res.status);
+  return res.json();
+}
+async function pullSync(){
+  if(!state.ghToken) return false;
+  const j=await ghRequest('data.json','GET');
+  if(!j||!j.content) return false;
+  try{
+    const data=JSON.parse(decodeURIComponent(escape(atob(String(j.content).replace(/\s/g,'')))));
+    if(data && Array.isArray(data.watchlist) && Array.isArray(data.holdings)){
+      const cloudEmpty = data.watchlist.length===0 && data.holdings.length===0;
+      const localHas = state.watchlist.length>0 || state.holdings.length>0;
+      if(cloudEmpty && localHas) return false;
+      state.watchlist=data.watchlist; state.holdings=data.holdings;
+      if(data.cash!=null) state.cash=data.cash;
+      state.syncSha=j.sha; saveLocal();
+      return true;
+    }
+  }catch(e){}
+  return false;
+}
+async function pushSync(){
+  if(!state.ghToken) return false;
+  let sha=null;
+  try{ const j=await ghRequest('data.json','GET'); if(j) sha=j.sha; }catch(e){}
+  const content=btoa(unescape(encodeURIComponent(JSON.stringify({watchlist:state.watchlist,holdings:state.holdings,cash:state.cash}))));
+  const body={ message:'sync data', content }; if(sha) body.sha=sha;
+  const j=await ghRequest('data.json','PUT', body);
+  if(j && j.content && j.content.sha) state.syncSha=j.content.sha;
+  return true;
+}
+function schedulePush(){ if(!state.ghToken) return; if(syncTimer) clearTimeout(syncTimer); syncTimer=setTimeout(()=>{ pushSync().catch(()=>{}); }, 2000); }
+async function toggleSync(){
+  if(!state.ghToken){
+    const t=prompt('开启 GitHub 云同步，需要一个 Token：\n\n请到 github.com → Settings → Developer settings → Personal access tokens → 生成（权限选 repo，或细粒度勾选该仓库 Contents 读写）→ 复制粘贴到这里：');
+    if(!t || !t.trim()) return;
+    state.ghToken=t.trim();
+    try{ localStorage.setItem('stockDashGhToken', state.ghToken); }catch(e){}
+  }
+  try{
+    const pulled=await pullSync();
+    if(pulled){ renderWatchlist(); renderHoldings(); alert('✅ 已从云端拉取数据（'+state.holdings.length+' 个持仓）'); }
+    else{ await pushSync(); alert('✅ 云端暂无数据，已上传本机数据，云同步已开启'); }
+  }catch(e){ alert('同步失败：'+e.message+'（请确认 Token 正确且有该仓库权限）'); }
+}
 
 /* ================= 大盘指数栏 ================= */
 const INDICES = [
@@ -845,7 +915,7 @@ async function loadDetail(item){
     renderHero(en,item,up,down); renderSector(en,item); renderHolders(en,item); renderChart(en,item,up,down); renderTechnical(en,item);
     renderBacktest(en); renderPosition(en,item);
     // 异步：大盘环境 + 事件
-    marketRegime(item).then(reg=>{ if(reg){ en.regime=reg; applyRegime(en,item,reg); } renderEvents(en,item); }).catch(()=>renderEvents(en,item));
+    marketRegime(item, en.quote&&en.quote.name).then(reg=>{ if(reg){ en.regime=reg; applyRegime(en,item,reg); } renderEvents(en,item); }).catch(()=>renderEvents(en,item));
     fetchEvents(item).then(ev=>{ en.events=ev; renderEvents(en,item); }).catch(e=>{ en.events={type:'error',msg:e.message}; renderEvents(en,item); });
   }catch(e){
     $('#hero').innerHTML='<span class="err">加载失败：'+esc(e.message)+'</span>';
@@ -1146,6 +1216,7 @@ function bindEvents(){
     const tr=e.target.closest('tr[data-k]'); if(tr){ const k=tr.dataset.k; const it=state.watchlist.find(x=>key(x)===k); if(it) loadDetail(it); } });
   $('#holdingsBody').addEventListener('click',e=>{ const rm=e.target.closest('.rm'); if(rm){ const k=rm.dataset.rmh; state.holdings=state.holdings.filter(h=>key(h)!==k); if(!state.watchlist.some(it=>key(it)===k)) state.cache.delete(k); if(state.selected&&key(state.selected)===k){ state.selected=null; $('#detailEmpty').style.display='block'; $('#detailContent').style.display='none'; } persist(); renderHoldings(); return; }
     const tb=e.target.closest('.tb'); if(tb){ const k=tb.dataset.k; const it=state.holdings.find(h=>key(h)===k); if(it) openTrade(it, tb.dataset.act); return; }
+    const del=e.target.closest('.del'); if(del){ const k=del.dataset.k; const it=state.holdings.find(h=>key(h)===k); if(it && confirm('删除 '+it.name+' 的持仓记录？')){ state.holdings=state.holdings.filter(h=>key(h)!==k); persist(); renderHoldings(); } return; }
     const tr=e.target.closest('tr[data-k]'); if(tr){ const k=tr.dataset.k; const it=state.holdings.find(x=>key(x)===k); if(it) loadDetail(it); } });
 
   function doSearch(){ const raw=$('#searchInput').value; const det=detectMarket(raw);
@@ -1171,6 +1242,7 @@ function bindEvents(){
   $('#themeBtn').addEventListener('click',()=>{ applyTheme(state.theme==='dark'?'light':'dark'); localStorage.setItem('stockDashTheme',state.theme); });
   $('#exportBtn').addEventListener('click', exportData);
   $('#importBtn').addEventListener('click', importData);
+  $('#syncBtn').addEventListener('click', toggleSync);
   $('#modalCancel').addEventListener('click', hideModal);
   $('#modalMask').addEventListener('click', e=>{ if(e.target.id==='modalMask') hideModal(); });
   $('#tradeCancel').addEventListener('click', hideTrade);
@@ -1203,7 +1275,8 @@ function bindEvents(){
   });
 }
 
-function persist(){ try{ localStorage.setItem('stockDashWatchlist',JSON.stringify(state.watchlist)); localStorage.setItem('stockDashHoldings',JSON.stringify(state.holdings)); localStorage.setItem('stockDashCash', String(state.cash)); }catch(e){} }
+function saveLocal(){ try{ localStorage.setItem('stockDashWatchlist',JSON.stringify(state.watchlist)); localStorage.setItem('stockDashHoldings',JSON.stringify(state.holdings)); localStorage.setItem('stockDashCash', String(state.cash)); }catch(e){} }
+function persist(){ saveLocal(); schedulePush(); }
 function showModal(title,desc,text,okLabel){ $('#modalTitle').textContent=title; $('#modalDesc').textContent=desc; $('#modalText').value=text; $('#modalOk').textContent=okLabel; $('#modalMask').style.display='flex'; }
 function hideModal(){ $('#modalMask').style.display='none'; }
 function copyText(t){ const ta=$('#modalText'); ta.focus(); ta.select();
@@ -1230,8 +1303,9 @@ function init(){
   try{ const w=localStorage.getItem('stockDashWatchlist'); state.watchlist=w?JSON.parse(w):DEFAULT_WATCHLIST.slice(); }catch(e){ state.watchlist=DEFAULT_WATCHLIST.slice(); }
   try{ const h=localStorage.getItem('stockDashHoldings'); state.holdings=h?JSON.parse(h):[]; }catch(e){ state.holdings=[]; }
   try{ state.cash=parseFloat(localStorage.getItem('stockDashCash'))||0; }catch(e){ state.cash=0; }
+  try{ state.ghToken=localStorage.getItem('stockDashGhToken')||''; }catch(e){}
   bindEvents(); renderWatchlist(); renderHoldings();
-  loadEcharts(()=>{ refreshQuotes(); refreshHistory(); refreshIndices(); });
+  loadEcharts(async ()=>{ if(state.ghToken){ try{ const p=await pullSync(); if(p) renderWatchlist(); }catch(e){} } refreshQuotes(); refreshHistory(); refreshIndices(); });
   startTimer();
   window.addEventListener('resize',()=>{ if(state.chart) state.chart.resize(); });
 }
