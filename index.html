@@ -268,7 +268,7 @@ function upDown(market, theme){
 const state = {
   theme:'light', view:'watch', marketFilter:'all', selected:null,
   watchlist:[], holdings:[], cache:new Map(), indexCache:new Map(),
-  finnhubKey:'', refreshSec:60, timer:null, lastHistRefresh:0, chart:null,
+  finnhubKey:'', refreshSec:60, timer:null, lastHistRefresh:0, lastActivity:Date.now(), chart:null,
   marketTab:'cn', marketSort:'f3', marketPage:1,
   boardType:'industry', boardSort:'f3', boardPage:1,
   cash:0, trade:null,
@@ -295,6 +295,23 @@ async function fetchJSON(url, timeout, retries){
     if(i<retries) await new Promise(r=>setTimeout(r,500));
   }
   throw lastErr;
+}
+
+/* 多数据源容错：依次尝试，全部失败才抛错 */
+async function firstSuccess(fns){
+  let lastErr=new Error('无可用数据源');
+  for(const fn of fns){ try{ return await fn(); }catch(e){ lastErr=e; } }
+  throw lastErr;
+}
+function decodeGBK(buf){ try{ return new TextDecoder('gbk').decode(buf); }catch(e){ return new TextDecoder('utf-8').decode(buf); } }
+async function fetchGBKText(url, timeout){
+  timeout=timeout||8000;
+  const ctrl=new AbortController(); const t=setTimeout(()=>ctrl.abort(), timeout);
+  try{
+    const res=await fetch(url,{signal:ctrl.signal, cache:'no-store'});
+    if(!res.ok) throw new Error('HTTP '+res.status);
+    return decodeGBK(await res.arrayBuffer());
+  } finally { clearTimeout(t); }
 }
 
 /* ================= 代码识别 ================= */
@@ -327,17 +344,80 @@ async function resolveUSSecid(code){
   throw new Error('未找到该美股代码（'+code+'）');
 }
 
-async function getQuote(item){
-  if(item.market==='us') return getQuoteUS(item);
-  if(item.market==='crypto') return getQuoteCrypto(item);
+async function getQuoteEastmoney(item){
   const url='https://push2.eastmoney.com/api/qt/stock/get?secid='+secidOf(item)+'&fields=f43,f44,f45,f46,f47,f48,f50,f57,f58,f59,f60,f127,f128,f168,f169,f170,f162,f167';
-  const j=await fetchJSON(url); const d=j&&j.data;
+  const j=await fetchJSON(url, 5000, 0); const d=j&&j.data;
   if(!d||d.f58==null) throw new Error('未找到该代码（'+item.code+'）');
   const dec=(d.f59!=null&&d.f59!=='-')?Number(d.f59):(item.market==='hk'?3:2); const sc=Math.pow(10,dec);
   const num=x=>(x==null||x==='-'||x==='')?NaN:Number(x);
   return { name:d.f58||item.name||item.code, code:item.code, market:item.market, dec:dec,
     price:num(d.f43)/sc, prev:num(d.f60)/sc, open:num(d.f46)/sc, high:num(d.f44)/sc, low:num(d.f45)/sc,
     vol:num(d.f47), amount:num(d.f48), turnover:num(d.f168), pe:num(d.f162)/100, pb:num(d.f167)/100, industry:d.f127, concept:d.f128, changePct:num(d.f170)/100, change:num(d.f169)/sc };
+}
+function decOf(s){ const m=String(s).match(/\.(\d+)$/); return m?m[1].length:2; }
+function tencentSym(item){ return (item.market==='hk'?'hk':(item.market==='sh'?'sh':'sz'))+item.code; }
+function parseTencentQuote(f, item){
+  const num=x=>(x==null||x===''||x==='-')?NaN:Number(x);
+  const price=num(f[3]);
+  if(!f[1]||!(price>0)) return null;
+  return { name:f[1], code:item.code, market:item.market, dec:decOf(f[3]),
+    price, prev:num(f[4]), open:num(f[5]), high:num(f[33]), low:num(f[34]),
+    vol:num(f[6]), amount:(item.market==='hk'?num(f[37]):num(f[37])*10000), turnover:num(f[38])*100, pe:num(f[39]), pb:num(f[46]),
+    change:num(f[31]), changePct:num(f[32]) };
+}
+async function getQuoteTencent(item){
+  const txt=await fetchGBKText('https://qt.gtimg.cn/q='+tencentSym(item));
+  const m=txt.match(/="([^"]*)"/);
+  if(!m) throw new Error('腾讯无数据');
+  const q=parseTencentQuote(m[1].split('~'), item);
+  if(!q) throw new Error('腾讯无该代码数据');
+  return q;
+}
+async function getQuotesTencentBatch(items){
+  const out=new Map(); if(!items.length) return out;
+  const symToItem={};
+  items.forEach(it=>{ symToItem[tencentSym(it)]=it; });
+  const txt=await fetchGBKText('https://qt.gtimg.cn/q='+Object.keys(symToItem).join(','));
+  const re=/v_([A-Za-z0-9]+)="([^"]*)"/g; let m;
+  while((m=re.exec(txt))){
+    const it=symToItem[m[1]]; if(!it) continue;
+    const q=parseTencentQuote(m[2].split('~'), it);
+    if(q) out.set(key(it), q);
+  }
+  return out;
+}
+async function getQuotesEastmoneyBatch(items){
+  const out=new Map(); if(!items.length) return out;
+  const secids=items.map(secidOf).join(',');
+  const url='https://push2.eastmoney.com/api/qt/ulist.np/get?secids='+secids+'&fields=f2,f3,f4,f5,f6,f8,f9,f12,f14,f15,f16,f17,f18,f23,f100&fltt=2&invt=2';
+  const j=await fetchJSON(url, 5000, 0);
+  const diff=(j&&j.data&&j.data.diff)||[];
+  const byCode={}; items.forEach(i=>{ byCode[i.code]=i; });
+  const num=x=>(x==null||x==='-'||x==='')?NaN:Number(x);
+  for(const x of diff){
+    const it=byCode[x.f12]; if(!it) continue;
+    const price=num(x.f2); if(!(price>0)) continue;
+    const baseDec=(it.market==='hk')?3:2;
+    out.set(key(it), { name:x.f14||it.name||it.code, code:it.code, market:it.market, dec:Math.max(decOf(x.f2),baseDec),
+      price, prev:num(x.f18), open:num(x.f17), high:num(x.f15), low:num(x.f16),
+      vol:num(x.f5), amount:num(x.f6), turnover:num(x.f8)*100, pe:num(x.f9), pb:num(x.f23),
+      industry:(x.f100&&x.f100!=='-')?x.f100:undefined, change:num(x.f4), changePct:num(x.f3) });
+  }
+  return out;
+}
+async function getQuoteCNBatch(items){
+  const out=new Map(); if(!items.length) return out;
+  // 第一遍：东财批量（一次请求覆盖全部，比逐只拉更不容易触发风控）
+  try{ const b=await getQuotesEastmoneyBatch(items); for(const [k,q] of b) out.set(k,q); }catch(e){}
+  // 第二遍：腾讯批量补齐东财没拿到的
+  const missing=items.filter(it=>!out.has(key(it)));
+  if(missing.length){ try{ const b=await getQuotesTencentBatch(missing); for(const [k,q] of b) out.set(k,q); }catch(e){} }
+  return out;
+}
+async function getQuote(item){
+  if(item.market==='us') return getQuoteUS(item);
+  if(item.market==='crypto') return getQuoteCrypto(item);
+  return firstSuccess([()=>getQuoteEastmoney(item), ()=>getQuoteTencent(item)]);
 }
 async function getQuoteUSYahoo(item){
   const url='https://query1.finance.yahoo.com/v8/finance/chart/'+encodeURIComponent(item.code)+'?range=5d&interval=1d';
@@ -361,7 +441,7 @@ async function getQuoteUSEastmoney(item){
   return { name:d.f58||item.code, code:item.code, market:'us', price:num(d.f43)/sc, prev:num(d.f60)/sc, open:num(d.f46)/sc,
     high:num(d.f44)/sc, low:num(d.f45)/sc, vol:num(d.f47), amount:num(d.f48), turnover:NaN, changePct:num(d.f170)/100, change:num(d.f169)/sc };
 }
-async function getQuoteUS(item){ return getQuoteUSEastmoney(item); }
+async function getQuoteUS(item){ return firstSuccess([()=>getQuoteUSEastmoney(item), ()=>getQuoteUSYahoo(item)]); }
 async function getQuoteCrypto(item){
   const sym=normalizeCryptoSymbol(item.code); let d=null;
   try{ d=await fetchJSON('https://data-api.binance.vision/api/v3/ticker/24hr?symbol='+sym); }
@@ -419,7 +499,7 @@ async function getHistoryUSEastmoney(item){
   if(!kl||!kl.length) throw new Error('无历史数据');
   return parseKlines(kl.slice(-320));
 }
-async function getHistoryUS(item){ return getHistoryUSEastmoney(item); }
+async function getHistoryUS(item){ return firstSuccess([()=>getHistoryUSEastmoney(item), ()=>getHistoryUSYahoo(item)]); }
 async function getHistoryCrypto(item){
   const sym=normalizeCryptoSymbol(item.code); let arr=null;
   try{ arr=await fetchJSON('https://data-api.binance.vision/api/v3/klines?symbol='+sym+'&interval=1d&limit=300'); }
@@ -781,18 +861,29 @@ async function toggleSync(){
 
 /* ================= 大盘指数栏 ================= */
 const INDICES = [
-  {name:'上证指数', secid:'1.000001'}, {name:'深证成指', secid:'0.399001'},
-  {name:'创业板指', secid:'0.399006'}, {name:'沪深300', secid:'1.000300'},
-  {name:'恒生指数', secid:'100.HSI'}, {name:'标普500', secid:'100.SPX'},
-  {name:'纳斯达克', secid:'100.NDX'}, {name:'道琼斯', secid:'100.DJIA'},
+  {name:'上证指数', secid:'1.000001', tx:'sh000001'}, {name:'深证成指', secid:'0.399001', tx:'sz399001'},
+  {name:'创业板指', secid:'0.399006', tx:'sz399006'}, {name:'沪深300', secid:'1.000300', tx:'sh000300'},
+  {name:'恒生指数', secid:'100.HSI', tx:'hkHSI'}, {name:'标普500', secid:'100.SPX', tx:'usINX'},
+  {name:'纳斯达克', secid:'100.NDX', tx:'usIXIC'}, {name:'道琼斯', secid:'100.DJIA', tx:'usDJI'},
   {label:'纳指期货', secid:'103.NQ00Y'}, {label:'标普期货', secid:'103.ES00Y'}, {label:'道指期货', secid:'103.YM00Y'}
 ];
+async function fetchIndexTencent(sym){
+  const txt=await fetchGBKText('https://qt.gtimg.cn/q='+sym);
+  const m=txt.match(/="([^"]*)"/); if(!m) return null;
+  const f=m[1].split('~');
+  const num=x=>(x==null||x===''||x==='-')?NaN:Number(x);
+  const price=num(f[3]); if(!(price>0)) return null;
+  return { price, chg:num(f[32]), name:f[1] };  // 腾讯字段：3=现价 32=涨跌幅% 1=名称
+}
 async function refreshIndices(){
   await Promise.all(INDICES.map(async ix=>{
-    try{ const j=await fetchJSON('https://push2.eastmoney.com/api/qt/stock/get?secid='+ix.secid+'&fields=f43,f58,f59,f170', 9000, 1);
-      const d=j&&j.data; if(!d||d.f43==null) return;
-      const dec=(d.f59!=null&&d.f59!=='-')?Number(d.f59):2;
-      ix.price=Number(d.f43)/Math.pow(10,dec); ix.chg=Number(d.f170)/100; if(!ix.label) ix.name=d.f58||ix.name;
+    try{
+      let price=null, chg=null, name=null;
+      try{ const j=await fetchJSON('https://push2.eastmoney.com/api/qt/stock/get?secid='+ix.secid+'&fields=f43,f58,f59,f170', 5000, 0);
+        const d=j&&j.data; if(d&&d.f43!=null){ const dec=(d.f59!=null&&d.f59!=='-')?Number(d.f59):2; price=Number(d.f43)/Math.pow(10,dec); chg=Number(d.f170)/100; name=d.f58||null; }
+      }catch(e){}
+      if(price==null && ix.tx){ const t=await fetchIndexTencent(ix.tx); if(t){ price=t.price; chg=t.chg; name=t.name||name; } }
+      if(price!=null){ ix.price=price; ix.chg=chg; if(!ix.label) ix.name=name||ix.name; }
     }catch(e){}
   }));
   renderIndices();
@@ -1228,7 +1319,16 @@ function renderChart(en,item,up,down){
 /* ================= 数据刷新 ================= */
 async function refreshQuotes(){
   const items=allItems();
-  await Promise.all(items.map(async it=>{ let en=state.cache.get(key(it)); if(!en){en={};state.cache.set(key(it),en);} try{ en.quote=await getQuote(it); if(en.quote && (!it.name || it.name===it.code)) it.name=en.quote.name; }catch(e){} }));
+  const cn=items.filter(it=>it.market==='sh'||it.market==='sz'||it.market==='hk');
+  const other=items.filter(it=>!(it.market==='sh'||it.market==='sz'||it.market==='hk'));
+  const cnMap=await getQuoteCNBatch(cn);
+  const otherRes=await Promise.all(other.map(async it=>{ try{ return {it,q:await getQuote(it)}; }catch(e){ return {it,q:null}; } }));
+  const otherMap=new Map();
+  for(const r of otherRes){ if(r.q) otherMap.set(key(r.it), r.q); }
+  for(const it of items){
+    const q=cnMap.get(key(it))||otherMap.get(key(it));
+    if(q){ let en=state.cache.get(key(it)); if(!en){en={};state.cache.set(key(it),en);} en.quote=q; if(!it.name||it.name===it.code) it.name=q.name; }
+  }
   $('#updatedAt').textContent=new Date().toLocaleTimeString('zh-CN');
   renderWatchlist(); renderHoldings();
   if(state.selected){ const en=state.cache.get(key(state.selected)); if(en&&en.quote){ const {up,down}=upDown(state.selected.market,state.theme); renderHero(en,state.selected,up,down); renderPosition(en,state.selected); } }
@@ -1251,7 +1351,17 @@ function applyTheme(theme){
 function startTimer(){
   if(state.timer) clearInterval(state.timer);
   if(state.refreshSec<=0) return;
-  state.timer=setInterval(()=>{ if(document.hidden) return; refreshQuotes(); refreshIndices(); if(Date.now()-state.lastHistRefresh>300000) refreshHistory(); }, state.refreshSec*1000);
+  state.timer=setInterval(()=>{
+    if(document.hidden) return;                              // 切到后台：暂停
+    if(Date.now()-state.lastActivity>3*60*1000) return;      // 页面无操作超过3分钟：暂停
+    refreshQuotes(); refreshIndices();
+    if(Date.now()-state.lastHistRefresh>300000) refreshHistory();
+  }, state.refreshSec*1000);
+}
+function bindIdlePause(){
+  const mark=()=>{ state.lastActivity=Date.now(); };
+  ['mousemove','mousedown','keydown','wheel','touchstart','scroll'].forEach(ev=>window.addEventListener(ev,mark,{passive:true}));
+  document.addEventListener('visibilitychange',()=>{ if(!document.hidden){ state.lastActivity=Date.now(); refreshQuotes(); refreshIndices(); } });
 }
 
 /* ================= ECharts 加载 ================= */
@@ -1362,7 +1472,7 @@ function init(){
   try{ const h=localStorage.getItem('stockDashHoldings'); state.holdings=h?JSON.parse(h):[]; }catch(e){ state.holdings=[]; }
   try{ state.cash=parseFloat(localStorage.getItem('stockDashCash'))||0; }catch(e){ state.cash=0; }
   try{ state.ghToken=localStorage.getItem('stockDashGhToken')||''; }catch(e){}
-  bindEvents(); renderWatchlist(); renderHoldings();
+  bindEvents(); bindIdlePause(); renderWatchlist(); renderHoldings();
   loadEcharts(async ()=>{ if(state.ghToken){ try{ const p=await pullSync(); if(p) renderWatchlist(); }catch(e){} } refreshQuotes(); refreshHistory(); refreshIndices(); });
   startTimer();
   window.addEventListener('resize',()=>{ if(state.chart) state.chart.resize(); });
