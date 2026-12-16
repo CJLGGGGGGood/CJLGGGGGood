@@ -906,15 +906,25 @@ async function fetchIndexTencent(sym){
   return { price, chg:num(f[32]), name:f[1] };  // 腾讯字段：3=现价 32=涨跌幅% 1=名称
 }
 async function refreshIndices(){
+  const updated=new Set();
+  // 第一遍：东财批量接口一次拉全部指数（现货+期货），比逐只 stock/get 更不容易被封
+  try{
+    const secids=INDICES.map(ix=>ix.secid).join(',');
+    const j=await fetchJSON('https://push2.eastmoney.com/api/qt/ulist.np/get?secids='+secids+'&fields=f2,f3,f12,f14&fltt=2&invt=2', 5000, 0);
+    const diff=(j&&j.data&&j.data.diff)||[];
+    const num=x=>(x==null||x==='-'||x==='')?NaN:Number(x);
+    const byCode={}; INDICES.forEach(ix=>{ byCode[ix.secid.split('.')[1]]=ix; });
+    for(const x of diff){
+      const ix=byCode[x.f12]; if(!ix) continue;
+      const price=num(x.f2); if(!(price>0)) continue;
+      ix.price=price; ix.chg=num(x.f3); if(!ix.label) ix.name=x.f14||ix.name;
+      updated.add(ix.secid);
+    }
+  }catch(e){}
+  // 第二遍：东财没拿到的现货指数走腾讯兜底（期货无备用源）
   await Promise.all(INDICES.map(async ix=>{
-    try{
-      let price=null, chg=null, name=null;
-      try{ const j=await fetchJSON('https://push2.eastmoney.com/api/qt/stock/get?secid='+ix.secid+'&fields=f43,f58,f59,f170', 5000, 0);
-        const d=j&&j.data; if(d&&d.f43!=null){ const dec=(d.f59!=null&&d.f59!=='-')?Number(d.f59):2; price=Number(d.f43)/Math.pow(10,dec); chg=Number(d.f170)/100; name=d.f58||null; }
-      }catch(e){}
-      if(price==null && ix.tx){ const t=await fetchIndexTencent(ix.tx); if(t){ price=t.price; chg=t.chg; name=t.name||name; } }
-      if(price!=null){ ix.price=price; ix.chg=chg; if(!ix.label) ix.name=name||ix.name; }
-    }catch(e){}
+    if(updated.has(ix.secid) || !ix.tx) return;
+    try{ const t=await fetchIndexTencent(ix.tx); if(t){ ix.price=t.price; ix.chg=t.chg; if(!ix.label) ix.name=t.name||ix.name; } }catch(e){}
   }));
   renderIndices();
 }
