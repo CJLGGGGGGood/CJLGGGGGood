@@ -441,7 +441,20 @@ async function getQuoteUSEastmoney(item){
   return { name:d.f58||item.code, code:item.code, market:'us', price:num(d.f43)/sc, prev:num(d.f60)/sc, open:num(d.f46)/sc,
     high:num(d.f44)/sc, low:num(d.f45)/sc, vol:num(d.f47), amount:num(d.f48), turnover:NaN, changePct:num(d.f170)/100, change:num(d.f169)/sc };
 }
-async function getQuoteUS(item){ return firstSuccess([()=>getQuoteUSEastmoney(item), ()=>getQuoteUSYahoo(item)]); }
+async function getQuoteUSTencent(item){
+  const txt=await fetchGBKText('https://qt.gtimg.cn/q=us'+item.code);
+  const m=txt.match(/="([^"]*)"/);
+  if(!m) throw new Error('腾讯无数据');
+  const f=m[1].split('~');
+  const num=x=>(x==null||x===''||x==='-')?NaN:Number(x);
+  const price=num(f[3]);
+  if(!f[1]||!(price>0)) throw new Error('腾讯无该代码数据');
+  return { name:f[1], code:item.code, market:'us', dec:decOf(f[3]),
+    price, prev:num(f[4]), open:num(f[5]), high:num(f[33]), low:num(f[34]),
+    vol:num(f[6]), amount:num(f[37]), turnover:NaN, pe:num(f[39]), pb:NaN,
+    change:num(f[31]), changePct:num(f[32]) };
+}
+async function getQuoteUS(item){ return firstSuccess([()=>getQuoteUSEastmoney(item), ()=>getQuoteUSTencent(item), ()=>getQuoteUSYahoo(item)]); }
 async function getQuoteCrypto(item){
   const sym=normalizeCryptoSymbol(item.code); let d=null;
   try{ d=await fetchJSON('https://data-api.binance.vision/api/v3/ticker/24hr?symbol='+sym); }
@@ -499,7 +512,24 @@ async function getHistoryUSEastmoney(item){
   if(!kl||!kl.length) throw new Error('无历史数据');
   return parseKlines(kl.slice(-320));
 }
-async function getHistoryUS(item){ return firstSuccess([()=>getHistoryUSEastmoney(item), ()=>getHistoryUSYahoo(item)]); }
+async function getHistoryUSTencent(item){
+  // 腾讯US的K线必须带交易所后缀(如 AAPL.OQ / BRK.B.N)，先取报价拿完整代码
+  let sym='us'+item.code;
+  try{
+    const qtxt=await fetchGBKText('https://qt.gtimg.cn/q=us'+item.code);
+    const qm=qtxt.match(/="([^"]*)"/);
+    if(qm){ const qf=qm[1].split('~'); if(qf[2]) sym='us'+qf[2]; }
+  }catch(e){}
+  const url='https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param='+sym+',day,,,320,qfq';
+  const j=await fetchJSON(url);
+  const node=j&&j.data&&j.data[sym];
+  const arr=node&&(node.qfqday||node.day);
+  if(!arr||arr.length<26) throw new Error('腾讯无历史数据');
+  const dates=[],opens=[],closes=[],highs=[],lows=[],vols=[];
+  arr.forEach(k=>{ dates.push(k[0]); opens.push(+k[1]); closes.push(+k[2]); highs.push(+k[3]); lows.push(+k[4]); vols.push(+k[5]||0); });
+  return { dates, opens, closes, highs, lows, vols };
+}
+async function getHistoryUS(item){ return firstSuccess([()=>getHistoryUSEastmoney(item), ()=>getHistoryUSTencent(item), ()=>getHistoryUSYahoo(item)]); }
 async function getHistoryCrypto(item){
   const sym=normalizeCryptoSymbol(item.code); let arr=null;
   try{ arr=await fetchJSON('https://data-api.binance.vision/api/v3/klines?symbol='+sym+'&interval=1d&limit=300'); }
