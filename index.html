@@ -188,6 +188,7 @@
       <div class="tiles" id="tiles"></div>
       <div id="sectorBox"></div>
       <div id="holdersBox"></div>
+      <div id="fundBox"></div>
       <div id="chart"></div>
       <div id="positionBox"></div>
       <div id="technicalBox"></div>
@@ -651,7 +652,7 @@ function renderHoldings(){
       html+=`<tr data-k="${esc(key(pos))}">
         <td>${esc(dispName)} <span class="sym">${esc(pos.code)}</span><br><span class="sym">仓位 ${posPct.toFixed(1)}%</span></td>
         <td class="num">${esc(fmt(pos.qty,0))} 股<br><span class="sym">成本 ${fmtPrice(pos.cost, q&&q.dec)}</span></td>
-        <td class="num">${fmtPrice(price, q&&q.dec)}<br><span class="sym" style="color:${dayCol}">日 ${dayPnl>=0?'+':'−'}${fmt(Math.abs(dayPnl),2)}</span></td>
+        <td class="num">${fmtPrice(price, q&&q.dec)}<br><span class="sym" style="color:${dayCol}">今日 ${dayPnl>=0?'+':'−'}${fmt(Math.abs(dayPnl),2)}</span></td>
         <td class="num">${fmt(val,2)}</td>
         <td class="num"><span style="color:${col}">${sgn}${fmt(Math.abs(pnl),2)}<br>${sgn}${fmt(Math.abs(pnlPct),2)}%</span><br><span class="sym">回本需+${rt.toFixed(2)}%</span></td>
         <td><span class="sym">${esc(advice)}</span></td>
@@ -733,7 +734,10 @@ async function pullSync(){
   const j=await ghRequest('data.json','GET');
   if(!j||!j.content) return false;
   try{
-    const data=JSON.parse(decodeURIComponent(escape(atob(String(j.content).replace(/\s/g,'')))));
+    const raw=decodeURIComponent(escape(atob(String(j.content).replace(/\s/g,''))));
+    const obj=JSON.parse(raw);
+    let data=obj;
+    if(obj && obj.enc){ data=decryptData(obj.enc, state.ghToken); }
     if(data && Array.isArray(data.watchlist) && Array.isArray(data.holdings)){
       const cloudEmpty = data.watchlist.length===0 && data.holdings.length===0;
       const localHas = state.watchlist.length>0 || state.holdings.length>0;
@@ -746,11 +750,15 @@ async function pullSync(){
   }catch(e){}
   return false;
 }
+function xorStr(str, key){ let out=''; for(let i=0;i<str.length;i++) out+=String.fromCharCode(str.charCodeAt(i)^key.charCodeAt(i%key.length)); return out; }
+function encryptData(obj, key){ return btoa(unescape(encodeURIComponent(xorStr(JSON.stringify(obj), key)))); }
+function decryptData(b64, key){ try{ return JSON.parse(xorStr(decodeURIComponent(escape(atob(b64))), key)); }catch(e){ return null; } }
 async function pushSync(){
   if(!state.ghToken) return false;
   let sha=null;
   try{ const j=await ghRequest('data.json','GET'); if(j) sha=j.sha; }catch(e){}
-  const content=btoa(unescape(encodeURIComponent(JSON.stringify({watchlist:state.watchlist,holdings:state.holdings,cash:state.cash}))));
+  const cipher=encryptData({watchlist:state.watchlist,holdings:state.holdings,cash:state.cash}, state.ghToken);
+  const content=btoa(unescape(encodeURIComponent(JSON.stringify({v:2,enc:cipher}))));
   const body={ message:'sync data', content }; if(sha) body.sha=sha;
   const j=await ghRequest('data.json','PUT', body);
   if(j && j.content && j.content.sha) state.syncSha=j.content.sha;
@@ -914,7 +922,7 @@ async function loadDetail(item){
     if(!en.history) en.history=await getHistory(item);
     en.analysis=analyze(en.history, item); en.backtest=backtest(en.analysis.ind);
     applyQuoteFactors(en, item);
-    renderHero(en,item,up,down); renderSector(en,item); renderHolders(en,item); renderChart(en,item,up,down); renderTechnical(en,item);
+    renderHero(en,item,up,down); renderSector(en,item); renderHolders(en,item); renderFundamental(en,item); renderChart(en,item,up,down); renderTechnical(en,item);
     renderBacktest(en); renderPosition(en,item);
     // 异步：大盘环境 + 事件
     marketRegime(item, en.quote&&en.quote.name).then(reg=>{ if(reg){ en.regime=reg; applyRegime(en,item,reg); } renderEvents(en,item); }).catch(()=>renderEvents(en,item));
@@ -1024,13 +1032,57 @@ async function renderHolders(en, item){
     box.innerHTML=html;
   }catch(e){ box.innerHTML=''; }
 }
+function peLevel(pe){ if(pe==null||isNaN(pe)) return ''; if(pe<0) return '亏损'; if(pe<15) return '偏低'; if(pe<=30) return '合理'; if(pe<=50) return '偏高'; return '高估'; }
+async function getFundamentals(item){
+  if(item.market!=='sh' && item.market!=='sz') return null;
+  const code=item.code+'.'+(item.market==='sh'?'SH':'SZ');
+  const url='https://datacenter.eastmoney.com/securities/api/data/v1/get?reportName=RPT_F10_FINANCE_MAINFINADATA&columns=SECUCODE,REPORT_DATE,TOTALOPERATEREVETZ,PARENTNETPROFITTZ,ROEJQ,XSMLL,ZCFZL&filter='+encodeURIComponent('(SECUCODE="'+code+'")')+'&pageNumber=1&pageSize=1&source=HSF10&client=PC';
+  const j=await fetchJSON(url);
+  const d=(j&&j.result&&j.result.data&&j.result.data[0])||null;
+  if(!d) return null;
+  return { date:String(d.REPORT_DATE||'').slice(0,10), revYoy:d.TOTALOPERATEREVETZ, profitYoy:d.PARENTNETPROFITTZ, roe:d.ROEJQ, grossMargin:d.XSMLL, debtRatio:d.ZCFZL };
+}
+async function getValuation(item){
+  if(item.market!=='sh' && item.market!=='sz') return null;
+  const code=item.code+'.'+(item.market==='sh'?'SH':'SZ');
+  const url='https://datacenter.eastmoney.com/securities/api/data/v1/get?reportName=RPT_VALUEANALYSIS_DET&columns=SECUCODE,TRADE_DATE,PE_TTM,PB_MRQ,TOTAL_MARKET_CAP&filter='+encodeURIComponent('(SECUCODE="'+code+'")')+'&pageNumber=1&pageSize=1&source=HSF10&client=PC';
+  const j=await fetchJSON(url);
+  const d=(j&&j.result&&j.result.data&&j.result.data[0])||null;
+  if(!d) return null;
+  return { pe:d.PE_TTM, pb:d.PB_MRQ, mcap:d.TOTAL_MARKET_CAP };
+}
+async function renderFundamental(en, item){
+  const box=$('#fundBox');
+  if(item.market!=='sh' && item.market!=='sz'){ box.innerHTML=''; return; }
+  box.innerHTML='<div class="muted" style="font-size:12px">加载财务与估值…</div>';
+  try{
+    const f=await getFundamentals(item), v=await getValuation(item);
+    let html='';
+    if(f){
+      const pct=x=>(x==null||isNaN(x))?'--':(x>0?'+':'')+fmt(x,2)+'%';
+      html+='<h3>财务面（'+esc(f.date)+'）</h3><div style="font-size:13px;line-height:2">';
+      html+=`<span style="margin-right:14px">营收同比 <b>${pct(f.revYoy)}</b></span>`;
+      html+=`<span style="margin-right:14px">净利同比 <b>${pct(f.profitYoy)}</b></span>`;
+      html+=`<span style="margin-right:14px">ROE <b>${f.roe==null?'--':fmt(f.roe,2)+'%'}</b></span>`;
+      html+=`<span style="margin-right:14px">毛利率 <b>${f.grossMargin==null?'--':fmt(f.grossMargin,2)+'%'}</b></span>`;
+      html+=`<span>负债率 <b>${f.debtRatio==null?'--':fmt(f.debtRatio,2)+'%'}</b></span></div>`;
+    }
+    if(v){
+      const lvl=peLevel(v.pe);
+      html+='<h3>估值</h3><div style="font-size:13px">市盈率(PE-TTM) <b>'+fmt(v.pe,2)+'</b>'+(lvl?'（'+lvl+'）':'')+' · 市净率(PB) <b>'+fmt(v.pb,2)+'</b>'+(v.mcap?' · 总市值 <b>'+fmtBig(v.mcap)+'</b>':'')+'</div>';
+      html+='<div class="muted" style="font-size:11px;margin-top:2px">「偏低/合理/偏高」为按市盈率绝对值的粗略判断，精确历史分位需额外数据源，暂未接入。</div>';
+    }
+    if(!f&&!v) html='';
+    box.innerHTML=html;
+  }catch(e){ box.innerHTML=''; }
+}
 function renderHero(en,item,up,down){
   const q=en.quote,a=en.analysis,theme=state.theme; const p=q.changePct, col=p>0?up:(p<0?down:PALETTE[theme].ink2), sgn=p>0?'+':(p<0?'−':'');
   const st=signalStatus(a.label); const rk=PALETTE[theme][a.risk.color];
   $('#hero').innerHTML=`
     <div class="name">${esc(q.name)} <span class="sym">${esc(q.code)} · ${MARKET_META[item.market].label}</span></div>
     <div class="price">${fmtPrice(q.price, q.dec)}</div>
-    <div class="chg" style="color:${col}">${sgn}${fmt(Math.abs(q.change),2)}（${sgn}${fmt(Math.abs(p),2)}%）</div>
+    <div class="chg" style="color:${col}">${sgn}${fmtPrice(Math.abs(q.change), q.dec)}（${sgn}${fmt(Math.abs(p),2)}%）</div>
     <span class="badge"><span class="dot" style="background:${PALETTE[theme][st.color]}"></span>${st.icon} ${esc(a.label)}</span>
     <span class="pill" style="border-color:${PALETTE[theme][st.color]}30;color:${PALETTE[theme][st.color]}">评分 ${a.score>0?'+':''}${a.score.toFixed(1)}</span>
     <span class="pill" style="border-color:${PALETTE[theme].ink2}40;color:${PALETTE[theme].ink2}">置信 ${a.confidence}%</span>
@@ -1048,7 +1100,7 @@ function renderHero(en,item,up,down){
     else if(r.t==='pct') val=(isNaN(r.v)?'--':fmt(r.v,2)+'%');
     else if(r.t==='num') val=(r.v==null||isNaN(r.v)?'--':fmt(r.v,2));
     else if(r.t==='txt') val=esc(r.v);
-    else val=fmtPrice(r.v);
+    else val=fmtPrice(r.v, q.dec);
     return `<div class="tile"><div class="lbl">${r.lbl}</div><div class="val"${r.t==='txt'?' style="font-size:13px"':''}>${val}</div></div>`;
   }).join('');
 }
