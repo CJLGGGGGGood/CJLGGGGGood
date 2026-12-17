@@ -271,7 +271,7 @@ const state = {
   finnhubKey:'', refreshSec:60, timer:null, lastHistRefresh:0, lastActivity:Date.now(), chart:null,
   marketTab:'cn', marketSort:'f3', marketPage:1,
   boardType:'industry', boardSort:'f3', boardPage:1,
-  cash:0, trade:null, trades:[], principal:0,
+  cash:0, trade:null, trades:[], principal:0, realizedPnl:0,
   ghToken:'', ghOwner:'CJLGGGGGGood', ghRepo:'CJLGGGGGood', syncSha:null
 };
 
@@ -730,9 +730,10 @@ function renderWatchlist(){
   });
   html+='</tbody></table>'; $('#watchBody').innerHTML=html;
 }
-function buyFee(amount){ return Math.max(amount*0.0005, 5) + amount*0.00001; }
-function sellFee(amount){ return Math.max(amount*0.0005, 5) + amount*0.0005 + amount*0.00001; }
-function roundTripPct(amount){ return (buyFee(amount)+sellFee(amount))/amount*100; }
+function isFund(item){ const c=String(item&&item.code||''); return (item&&item.market==='sh'&&c[0]==='5')||(item&&item.market==='sz'&&c[0]==='1'); }
+function buyFee(amount, fund){ return Math.max(amount*0.0005, 5) + (fund?0:amount*0.00001); }
+function sellFee(amount, fund){ return Math.max(amount*0.0005, 5) + (fund?0:amount*0.0005) + (fund?0:amount*0.00001); }
+function roundTripPct(amount, fund){ return (buyFee(amount,fund)+sellFee(amount,fund))/amount*100; }
 
 function renderHoldings(){
   const theme=state.theme;
@@ -745,7 +746,9 @@ function renderHoldings(){
   let html='<div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-bottom:12px;font-size:13px">';
   html+=`<span>可用资金 <input type="number" id="cashInput" value="${state.cash}" step="any" style="width:110px;margin-left:4px"> 元</span>`;
   html+=`<span>总资产 <b class="num">${fmt(totAssets,2)}</b></span><span>持仓市值 <b class="num">${fmt(totVal,2)}</b></span>`;
+  const rcol=state.realizedPnl>=0?upDown('sh',theme).up:upDown('sh',theme).down, rsgn=state.realizedPnl>=0?'+':'−';
   html+=`<span>总盈亏 <b class="num" style="color:${pcol}">${psgn}${fmt(Math.abs(totPnl),2)}${state.principal>0?`（${psgn}${fmt(Math.abs(totPnlPct),2)}%）`:''}</b></span>`;
+  html+=`<span>已实现盈亏 <b class="num" style="color:${rcol}">${rsgn}${fmt(Math.abs(state.realizedPnl),2)}</b></span>`;
   if(state.holdings.length) html+=`<button id="clearHoldings" style="font-size:12px;color:${PALETTE[theme].critical}">清空全部持仓</button>`;
   html+='</div>';
 
@@ -779,7 +782,7 @@ function renderHoldings(){
     });
     html+='</tbody></table>';
   }
-  html+=`<div class="muted" style="font-size:12px;margin-top:8px">成本为「摊薄成本」：卖出盈利会摊低剩余成本、做T后成本随之变化（同券商/同花顺）。费用：佣金万五(最低5元) · 印花税卖出0.05% · 过户费万0.1。</div>`;
+  html+=`<div class="muted" style="font-size:12px;margin-top:8px">成本为「买入加权平均成本」，卖出不改变成本（同券商/同花顺）；卖出盈利计入「已实现盈亏」。总盈亏＝浮动盈亏＋已实现盈亏。费用：佣金万五(最低5元) · 股票印花税卖出0.05% · 过户费万0.1（基金/ETF 免印花税、免过户费）。</div>`;
 
   if(state.trades.length){
     html+=`<div style="margin-top:16px;display:flex;align-items:center;gap:12px"><h3 style="font-size:14px;margin:0">交易记录</h3><button id="clearTrades" style="font-size:12px;color:${PALETTE[theme].critical}">清空交易记录</button></div>`;
@@ -796,7 +799,7 @@ function renderHoldings(){
 
   $('#holdingsBody').innerHTML=html;
   const ci=$('#cashInput'); if(ci){ ci.addEventListener('change',()=>{ const nv=parseFloat(ci.value)||0; state.principal+=nv-state.cash; state.cash=nv; persist(); renderHoldings(); }); }
-  const cc=$('#clearHoldings'); if(cc){ cc.addEventListener('click',()=>{ if(confirm('确定清空全部持仓记录吗？（可用资金不变，总盈亏归零重算）')){ state.holdings=[]; state.principal=state.cash; persist(); renderHoldings(); } }); }
+  const cc=$('#clearHoldings'); if(cc){ cc.addEventListener('click',()=>{ if(confirm('确定清空全部持仓记录吗？（可用资金不变，总盈亏归零重算）')){ state.holdings=[]; state.principal=state.cash; state.realizedPnl=0; persist(); renderHoldings(); } }); }
   const ct=$('#clearTrades'); if(ct){ ct.addEventListener('click',()=>{ if(confirm('确定清空全部交易记录吗？（持仓与资金不变）')){ state.trades=[]; persist(); renderHoldings(); } }); }
 }
 
@@ -813,12 +816,13 @@ function openTrade(item, act){
 function updateTradePreview(){
   const t=state.trade; if(!t) return;
   const price=parseFloat($('#tradePrice').value)||0, qty=parseFloat($('#tradeQty').value)||0;
+  const fund=isFund(t.item);
   const amount=price*qty; let html='';
   if(amount>0){
-    const fee=t.act==='buy'?buyFee(amount):sellFee(amount);
-    html+=`成交额 <b>${fmt(amount,2)}</b> 元 · 费用 <b>${fmt(fee,2)}</b> 元（${(fee/amount*100).toFixed(3)}%）<br>`;
+    const fee=t.act==='buy'?buyFee(amount,fund):sellFee(amount,fund);
+    html+=`成交额 <b>${fmt(amount,2)}</b> 元 · 费用 <b>${fmt(fee,2)}</b> 元（${(fee/amount*100).toFixed(3)}%）`+(fund?' <span class="sym">（基金/ETF 免印花税）</span>':'')+`<br>`;
     if(t.act==='buy'){
-      html+=`买入总成本 <b>${fmt(amount+fee,2)}</b> 元<br>往返成本约 <b>${roundTripPct(amount).toFixed(3)}%</b>，需涨 <b>${roundTripPct(amount).toFixed(2)}%</b> 回本`;
+      html+=`买入总成本 <b>${fmt(amount+fee,2)}</b> 元<br>往返成本约 <b>${roundTripPct(amount,fund).toFixed(3)}%</b>，需涨 <b>${roundTripPct(amount,fund).toFixed(2)}%</b> 回本`;
       if(amount<10000) html+=`<br><span style="color:${PALETTE[state.theme].critical}">⚠️ 金额不足1万，5元最低费占比偏高</span>`;
       if(state.cash<amount+fee) html+=`<br><span style="color:${PALETTE[state.theme].critical}">⚠️ 可用资金不足（需 ${fmt(amount+fee,2)}，现有 ${fmt(state.cash,2)}）</span>`;
     }else{
@@ -836,7 +840,7 @@ function confirmTrade(){
   const en=state.cache.get(key(t.item)); const dec=(en&&en.quote&&en.quote.dec!=null)?en.quote.dec:2;
   const name=t.item.name, code=t.item.code, market=t.item.market;
   if(t.act==='buy'){
-    const fee=buyFee(amount), total=amount+fee;
+    const fee=buyFee(amount, isFund(t.item)), total=amount+fee;
     if(state.cash<total){ alert('可用资金不足'); return; }
     state.cash-=total;
     let costAfter;
@@ -846,12 +850,12 @@ function confirmTrade(){
     alert('已买入 '+name+' '+qty+' 股 @ '+fmt(price,2)+'，含费成本 '+fmt(costAfter, dec)+' 元');
   }else{
     if(!pos||pos.qty<qty-1e-9){ alert('持仓数量不足'); return; }
-    const fee=sellFee(amount), net=amount-fee;
+    const fee=sellFee(amount, isFund(t.item)), net=amount-fee;
     const costBefore=pos.cost;
     const realized=net-costBefore*qty;
-    state.cash+=net; pos.qty-=qty;
+    state.cash+=net; state.realizedPnl+=realized; pos.qty-=qty;
     if(pos.qty<=0.0001){ state.holdings=state.holdings.filter(h=>key(h)!==key(t.item)); }
-    else{ pos.cost=(costBefore*(pos.qty+qty)-net)/pos.qty; }
+    // 成本不变（同花顺标准）：卖出不摊薄成本，盈利计入已实现盈亏
     state.trades.push({time:tsHM(), name, code, market, side:'卖出', qty, price, amount, fee, dec, realized, cost:pos.qty>0.0001?pos.cost:null});
     alert('已卖出 '+name+' '+qty+' 股 @ '+fmt(price,2)+'，到账 '+fmt(net,2)+' 元，本次盈亏 '+(realized>=0?'+':'−')+fmt(Math.abs(realized),2)+' 元');
   }
@@ -888,6 +892,7 @@ async function pullSync(){
       if(Array.isArray(data.trades)) state.trades=data.trades;
       if(data.principal!=null&&isFinite(data.principal)) state.principal=data.principal;
       else { let c0=0; state.holdings.forEach(p=>{ c0+=(p.cost||0)*(p.qty||0); }); state.principal=state.cash+c0; }
+      if(data.realizedPnl!=null&&isFinite(data.realizedPnl)) state.realizedPnl=data.realizedPnl; else state.realizedPnl=0;
       state.syncSha=j.sha; saveLocal();
       return true;
     }
@@ -901,7 +906,7 @@ async function pushSync(){
   if(!state.ghToken) return false;
   let sha=null;
   try{ const j=await ghRequest('data.json','GET'); if(j) sha=j.sha; }catch(e){}
-  const cipher=encryptData({watchlist:state.watchlist,holdings:state.holdings,cash:state.cash,trades:state.trades,principal:state.principal}, state.ghToken);
+  const cipher=encryptData({watchlist:state.watchlist,holdings:state.holdings,cash:state.cash,trades:state.trades,principal:state.principal,realizedPnl:state.realizedPnl}, state.ghToken);
   const content=btoa(unescape(encodeURIComponent(JSON.stringify({v:2,enc:cipher}))));
   const body={ message:'sync data', content }; if(sha) body.sha=sha;
   const j=await ghRequest('data.json','PUT', body);
@@ -1519,26 +1524,56 @@ function bindEvents(){
   });
 }
 
-function saveLocal(){ try{ localStorage.setItem('stockDashWatchlist',JSON.stringify(state.watchlist)); localStorage.setItem('stockDashHoldings',JSON.stringify(state.holdings)); localStorage.setItem('stockDashCash', String(state.cash)); localStorage.setItem('stockDashTrades', JSON.stringify(state.trades||[])); localStorage.setItem('stockDashPrincipal', String(state.principal)); }catch(e){} }
+function saveLocal(){ try{ localStorage.setItem('stockDashWatchlist',JSON.stringify(state.watchlist)); localStorage.setItem('stockDashHoldings',JSON.stringify(state.holdings)); localStorage.setItem('stockDashCash', String(state.cash)); localStorage.setItem('stockDashTrades', JSON.stringify(state.trades||[])); localStorage.setItem('stockDashPrincipal', String(state.principal)); localStorage.setItem('stockDashRealized', String(state.realizedPnl||0)); }catch(e){} }
 function persist(){ saveLocal(); schedulePush(); }
 function showModal(title,desc,text,okLabel){ $('#modalTitle').textContent=title; $('#modalDesc').textContent=desc; $('#modalText').value=text; $('#modalOk').textContent=okLabel; $('#modalMask').style.display='flex'; }
 function hideModal(){ $('#modalMask').style.display='none'; }
 function copyText(t){ const ta=$('#modalText'); ta.focus(); ta.select();
   if(navigator.clipboard&&navigator.clipboard.writeText){ navigator.clipboard.writeText(t).then(()=>alert('已复制到剪贴板'),()=>{document.execCommand('copy');alert('已复制（如未成功请手动 Ctrl+C）');}); }
   else { document.execCommand('copy'); alert('已复制（如未成功请手动 Ctrl+C）'); } }
-function exportData(){ const data=JSON.stringify({v:1,watchlist:state.watchlist,holdings:state.holdings,cash:state.cash,trades:state.trades,principal:state.principal});
+function exportData(){ const data=JSON.stringify({v:1,watchlist:state.watchlist,holdings:state.holdings,cash:state.cash,trades:state.trades,principal:state.principal,realizedPnl:state.realizedPnl});
   showModal('导出数据','复制下面这段内容，到另一台设备点「导入」粘贴即可同步持仓与自选：', data, '复制');
   $('#modalOk').onclick=()=>copyText($('#modalText').value); }
 function importData(){ showModal('导入数据','粘贴之前导出的内容，点「导入」将覆盖本设备的持仓与自选：','','导入');
   $('#modalOk').onclick=()=>{ try{
     const o=JSON.parse($('#modalText').value);
     if(!o||!Array.isArray(o.watchlist)||!Array.isArray(o.holdings)) throw new Error('内容格式不正确');
-    state.watchlist=o.watchlist; state.holdings=o.holdings; if(o.cash!=null) state.cash=o.cash; state.trades=Array.isArray(o.trades)?o.trades:[]; if(o.principal!=null&&isFinite(o.principal)) state.principal=o.principal; else { let c0=0; state.holdings.forEach(p=>{ c0+=(p.cost||0)*(p.qty||0); }); state.principal=state.cash+c0; } persist();
+    state.watchlist=o.watchlist; state.holdings=o.holdings; if(o.cash!=null) state.cash=o.cash; state.trades=Array.isArray(o.trades)?o.trades:[]; if(o.principal!=null&&isFinite(o.principal)) state.principal=o.principal; else { let c0=0; state.holdings.forEach(p=>{ c0+=(p.cost||0)*(p.qty||0); }); state.principal=state.cash+c0; } if(o.realizedPnl!=null&&isFinite(o.realizedPnl)) state.realizedPnl=o.realizedPnl; else state.realizedPnl=0; persist();
     state.cache.clear(); renderWatchlist(); renderHoldings(); hideModal();
     refreshQuotes(); refreshHistory(); alert('导入成功');
   }catch(e){ alert('导入失败：'+e.message); } }; }
 
 /* ================= 初始化 ================= */
+/* 旧版（卖出摊薄成本）→ 新版（买入加权 + 已实现盈亏）一次性迁移：用交易记录重放重建成本 */
+function migrateLegacyCosts(){
+  let legacy=false; try{ legacy = localStorage.getItem('stockDashRealized')==null; }catch(e){}
+  if(!legacy || !state.trades.length) return false;
+  const map=new Map(); let realized=0;
+  for(const t of state.trades){
+    const k=t.market+':'+t.code; const fund=isFund(t);
+    if(t.side==='买入'){
+      const fee=buyFee(t.amount, fund), total=t.amount+fee;
+      let p=map.get(k);
+      if(!p){ p={name:t.name, code:t.code, market:t.market, qty:0, cost:0}; map.set(k,p); }
+      const nq=p.qty+t.qty; p.cost=(p.qty*p.cost+total)/nq; p.qty=nq;
+    }else if(t.side==='卖出'){
+      const fee=sellFee(t.amount, fund), net=t.amount-fee;
+      const p=map.get(k);
+      if(!p || p.qty < t.qty-1e-9) return false; // 记录不完整（有手动加减仓），不迁移
+      realized += net - p.cost*t.qty;
+      p.qty-=t.qty; if(p.qty<=0.0001) map.delete(k);
+    }
+  }
+  if(map.size !== state.holdings.length) return false;
+  for(const p of state.holdings){ const r=map.get(key(p)); if(!r || Math.abs(r.qty-p.qty)>1e-6) return false; }
+  for(const p of state.holdings){ const r=map.get(key(p)); if(r) p.cost=r.cost; }
+  state.realizedPnl=realized;
+  let c0=0; state.holdings.forEach(p=>{ c0+=(p.cost||0)*(p.qty||0); });
+  state.principal=state.cash+c0-realized;
+  saveLocal();
+  return true;
+}
+
 function init(){
   let savedTheme=null; try{ savedTheme=localStorage.getItem('stockDashTheme'); }catch(e){}
   state.theme=(savedTheme==='dark'||savedTheme==='light')?savedTheme:((window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light');
@@ -1549,7 +1584,9 @@ function init(){
   try{ state.cash=parseFloat(localStorage.getItem('stockDashCash'))||0; }catch(e){ state.cash=0; }
   try{ const tr=localStorage.getItem('stockDashTrades'); state.trades=tr?JSON.parse(tr):[]; }catch(e){ state.trades=[]; }
   try{ const pv=parseFloat(localStorage.getItem('stockDashPrincipal')); if(isFinite(pv)&&pv>0){ state.principal=pv; } else { let c0=0; state.holdings.forEach(p=>{ c0+=(p.cost||0)*(p.qty||0); }); state.principal=state.cash+c0; } }catch(e){ state.principal=state.cash; }
+  try{ const rp=parseFloat(localStorage.getItem('stockDashRealized')); state.realizedPnl=isFinite(rp)?rp:0; }catch(e){ state.realizedPnl=0; }
   try{ state.ghToken=localStorage.getItem('stockDashGhToken')||''; }catch(e){}
+  if(migrateLegacyCosts()) setTimeout(()=>{ alert('检测到旧版成本算法，已按交易记录自动重算持仓成本与已实现盈亏（总盈亏不变）。请核对持仓成本与「已实现盈亏」数值。'); }, 500);
   bindEvents(); bindIdlePause(); renderWatchlist(); renderHoldings();
   loadEcharts(async ()=>{ if(state.ghToken){ try{ const p=await pullSync(); if(p) renderWatchlist(); }catch(e){} } refreshQuotes(); refreshHistory(); refreshIndices(); });
   startTimer();
